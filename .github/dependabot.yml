@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+
+  # Every merge rebuilds the image and so also picks up new Alpine packages.
+  - package-ecosystem: docker
+    directory: /relay
+    schedule:
+      interval: weekly

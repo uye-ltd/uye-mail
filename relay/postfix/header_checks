@@ -1,0 +1,6 @@
+# Each sender header must hold one address at uye.rocks. The display name may not contain "@", "<"
+# or ",", so it cannot show another address. The first match decides.
+/^(Resent-)?(From|Sender):\s*("?[^@<>,"]*"?\s*<)?[a-z0-9._+=-]+@uye\.rocks>?\s*$/  DUNNO
+/^(Resent-)?(From|Sender)\s*:/  REJECT 5.7.1 sender header must be one address at uye.rocks
+# Internal container addresses do not leave the server.
+/^Received\s*:/  IGNORE
