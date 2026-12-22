@@ -1,0 +1,59 @@
+# Disposable test stack without any route to the internet. `uye-mail` has the same settings as the
+# production manifest in infra-ansible, apart from the test CA.
+services:
+  uye-mail:
+    image: uye-mail-relay:test
+    pull_policy: never
+    build: ..
+    environment:
+      RELAY_SUBNET: ${MAIL_SUBNET:-172.31.250.0/28}
+    read_only: true
+    tmpfs: ["/run:size=16m,mode=0755"]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    volumes:
+      - spool:/var/lib/uye-mail
+      - ${TEST_DIR:-.}/credentials:/run/uye-mail:ro
+      - ${TEST_DIR:-.}/tls/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    networks: [mail, egress, telemetry]
+
+  # Answers to Brevo's name on the egress network, so the image needs no test settings.
+  upstream:
+    image: uye-mail-relay:test
+    pull_policy: never
+    entrypoint: [python3, -u, /tests/upstream.py]
+    volumes:
+      - .:/tests:ro
+      - ${TEST_DIR:-.}/tls:/tls:ro
+      - ${TEST_DIR:-.}/inbox:/inbox
+    init: true
+    healthcheck: {disable: true}
+    networks:
+      egress:
+        aliases: [smtp-relay.brevo.com]
+
+  # Plays Keycloak: a container on mail-net.
+  client:
+    image: uye-mail-relay:test
+    pull_policy: never
+    entrypoint: [sleep, infinity]
+    init: true
+    healthcheck: {disable: true}
+    volumes: [".:/tests:ro"]
+    networks: [mail]
+
+networks:
+  mail:
+    internal: true
+    ipam:
+      config: [{subnet: "${MAIL_SUBNET:-172.31.250.0/28}"}]
+  egress:
+    internal: true
+  telemetry:
+    internal: true
+
+volumes:
+  spool:

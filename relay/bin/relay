@@ -1,0 +1,251 @@
+#!/usr/bin/python3 -I
+"""Entry point of the outbound mail relay.
+
+  relay run           PID 1: write the runtime Postfix config, start Postfix and the guard
+  relay guard         unprivileged: redact the Postfix log, limit the volume, serve metrics
+  relay healthcheck   the SMTP port on mail-net answers
+"""
+import http.server
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+TEMPLATES = Path("/usr/share/uye-mail")
+CONFIG = Path("/run/postfix")  # /etc/postfix points here
+CREDENTIALS = Path("/run/uye-mail/sasl_passwd")
+STATE = Path("/var/lib/uye-mail/guard/accepted.json")
+POLICY_PORT = 10030  # smtpd_end_of_data_restrictions in main.cf
+METRICS_PORT = 9154
+GUARD_UID, GUARD_GID, POSTDROP_GID = 103, 103, 102
+DAY = 86400
+# Recipients per window. Brevo's free plan sends 300 a day; the rest is a reserve. The hourly limit
+# keeps one burst from using up the whole day.
+LIMITS = ((3600, 60), (DAY, 280))
+
+
+def own_address():
+    """The container's address on mail-net, and that network."""
+    network = ipaddress.ip_network(os.environ.get("RELAY_SUBNET", ""))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((str(network.network_address + 1), 9))  # picks a route, sends nothing
+        address = probe.getsockname()[0]
+    if ipaddress.ip_address(address) not in network:
+        raise ValueError("no address in RELAY_SUBNET")
+    return address, network
+
+
+# --- run -------------------------------------------------------------------------------------
+
+def run():
+    try:
+        address, network = own_address()
+    except (ValueError, OSError) as error:
+        sys.exit(f"relay: RELAY_SUBNET must be the subnet of mail-net: {error}")
+    # Postfix would start without it and send unauthenticated.
+    if not CREDENTIALS.is_file() or not CREDENTIALS.stat().st_size:
+        sys.exit(f"relay: {CREDENTIALS} is missing or empty")
+    shutil.copytree(TEMPLATES, CONFIG, dirs_exist_ok=True)
+    with open(CONFIG / "main.cf", "a", encoding="utf-8") as stream:
+        stream.write(f"\nmynetworks = {network}\n")
+    master = CONFIG / "master.cf"
+    master.write_text(master.read_text(encoding="utf-8").replace("@LISTEN@", address), encoding="utf-8")
+
+    guard = subprocess.Popen([sys.executable, "-I", __file__, "guard"], stdin=subprocess.PIPE,
+                             user=GUARD_UID, group=GUARD_GID, extra_groups=[POSTDROP_GID])
+    postfix = subprocess.Popen(["postfix", "start-fg"], stdin=subprocess.DEVNULL,
+                               stdout=guard.stdin, stderr=guard.stdin)
+    guard.stdin.close()
+    # Sent mail stays in the queue volume, so stopping needs no draining.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: postfix.terminate())
+    # Neither works without the other; the restart policy starts both again.
+    while True:
+        pid, status = os.wait()
+        if pid == postfix.pid:
+            # Workers run as another user, so without CAP_KILL Postfix cannot stop them, and the log
+            # stays open while one is idle. They end with this process; the queue is crash-safe.
+            try:
+                guard.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.exit(os.waitstatus_to_exitcode(status) & 0xFF)
+        if pid == guard.pid:
+            postfix.terminate()
+            postfix.wait()
+            sys.exit(1)
+
+
+# --- guard: log ------------------------------------------------------------------------------
+
+# Container logs go to Loki, where every Grafana viewer can read them. Kept: the queue ID, our own
+# sender, the message ID and the upstream's reply. Every other address is replaced, also inside
+# replies. The recipient of a queue ID can be looked up in Brevo.
+REDACT = re.compile(
+    r"(?P<keep>\bfrom=<[\w.+-]+@uye\.rocks>|\bmessage-id=<[^<>]*>|\bqueued as <[^<>]*>)"
+    r"|(?P<field>\b(?:orig_)?to=|\bfrom=)<[^>]*>"
+    r"|(?:\"[^\"]*\"|[^\s<>,;:=\"'()\[\]]+)@[^\s<>,;:=\"'()]+")
+HEADER = re.compile(r"(: reject: header [\w-]+:).*( from \S+\[[\d.]+\]; from=<)")
+DELIVERY = re.compile(r"postfix/(?:smtp|error)\[\d+\]: \w+: to=<.*, status=(sent|deferred|bounced)\b")
+EXPIRED = re.compile(r"postfix/qmgr\[\d+\]: \w+: from=<.*, status=(expired|force-expired)\b")
+REJECT = re.compile(r"postfix/(?:smtpd|cleanup)\[\d+\]: \w+: reject: ")
+counters = {"sent": 0, "deferred": 0, "bounced": 0, "expired": 0}
+rejected = 0
+
+
+def redact(line):
+    line = HEADER.sub(r"\1 <hidden>\2", line)
+    return REDACT.sub(lambda m: m["keep"] or f"{m['field'] or ''}<hidden>", line)
+
+
+def count(line):
+    global rejected
+    if match := DELIVERY.search(line) or EXPIRED.search(line):
+        counters["expired" if "expired" in match[1] else match[1]] += 1
+    elif REJECT.search(line):
+        rejected += 1
+
+
+def follow_log(stream, out, address):
+    own = re.compile(rf"postfix/smtpd\[\d+\]: (?:dis)?connect from \S+\[{re.escape(address)}\]")
+    for raw in stream:
+        line = raw.decode("utf-8", "replace").rstrip("\n")
+        count(line)
+        if not own.search(line):  # the health check
+            out.write(redact(line) + "\n")
+            out.flush()
+
+
+# --- guard: volume ---------------------------------------------------------------------------
+
+class Volume:
+    """Recipients accepted during the last day, kept on the queue volume across restarts.
+
+    Postfix asks before header_checks decide, so a message refused there is counted as well."""
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.Lock()
+        self.accepted = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+    def used(self, window, now=None):
+        since = (now or time.time()) - window
+        return sum(number for at, number in list(self.accepted) if at > since)
+
+    def take(self, number):
+        with self.lock:
+            now = time.time()
+            for window, limit in LIMITS:
+                if self.used(window, now) + number > limit:
+                    return False
+            accepted = [entry for entry in self.accepted if entry[0] > now - DAY] + [[now, number]]
+            # Saved before it is counted: a full disk refuses mail instead of losing the count.
+            descriptor, temporary = tempfile.mkstemp(dir=self.path.parent)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(accepted, stream)
+            os.replace(temporary, self.path)
+            self.accepted = accepted
+            return True
+
+
+def decide(volume, request):
+    """Postfix policy protocol: one request in, one action out."""
+    # A message without a readable count is an error; Postfix then answers 451.
+    number = max(1, int(request["recipient_count"]))
+    return "DUNNO" if volume.take(number) else "DEFER 4.7.1 mail volume limit reached, try again later"
+
+
+class Policy(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = {}
+        for raw in self.rfile:
+            name, separator, value = raw.decode("utf-8", "replace").rstrip("\n").partition("=")
+            if separator:
+                request[name] = value
+                continue
+            self.wfile.write(f"action={decide(self.server.volume, request)}\n\n".encode())
+            request = {}
+
+
+# --- guard: metrics --------------------------------------------------------------------------
+
+def queue():
+    """Number of queued messages and the age of the oldest one."""
+    listing = subprocess.run(["postqueue", "-j"], capture_output=True, timeout=10, check=True).stdout
+    arrivals = [json.loads(line)["arrival_time"] for line in listing.splitlines() if line]
+    return len(arrivals), max(0, int(time.time()) - min(arrivals)) if arrivals else 0
+
+
+def metrics(volume):
+    length, oldest = queue()
+    lines = ["# TYPE uye_mail_deliveries_total counter"]
+    lines += [f'uye_mail_deliveries_total{{status="{name}"}} {value}' for name, value in counters.items()]
+    for name, kind, value in (
+            ("uye_mail_rejected_total", "counter", rejected),
+            ("uye_mail_accepted_recipients_1h", "gauge", volume.used(LIMITS[0][0])),
+            ("uye_mail_accepted_recipients_24h", "gauge", volume.used(DAY)),
+            ("uye_mail_hourly_limit", "gauge", LIMITS[0][1]),
+            ("uye_mail_daily_limit", "gauge", LIMITS[1][1]),
+            ("uye_mail_queue_messages", "gauge", length),
+            ("uye_mail_queue_oldest_seconds", "gauge", oldest)):
+        lines += [f"# TYPE {name} {kind}", f"{name} {value}"]
+    return "\n".join(lines) + "\n"
+
+
+class Metrics(http.server.BaseHTTPRequestHandler):
+    timeout = 10
+
+    def do_GET(self):
+        status, body = 404, "not found\n"
+        if self.path == "/metrics":
+            try:
+                status, body = 200, metrics(self.server.volume)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                status, body = 500, "queue unavailable\n"  # the target shows as down
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *_):
+        pass
+
+
+class TcpServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+
+def guard():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    volume = Volume(STATE)
+    for host, port, handler in (("127.0.0.1", POLICY_PORT, Policy), ("0.0.0.0", METRICS_PORT, Metrics)):
+        server = TcpServer((host, port), handler)
+        server.volume = volume
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    follow_log(sys.stdin.buffer, sys.stdout, own_address()[0])
+
+
+def healthcheck():
+    # Not the upstream: with Brevo down the relay must keep accepting mail, and an unhealthy
+    # container would make the executor roll back.
+    with socket.create_connection((own_address()[0], 25), timeout=4) as connection:
+        if not connection.recv(256).startswith(b"220 "):
+            sys.exit("no SMTP greeting")
+        connection.sendall(b"QUIT\r\n")
+        connection.recv(256)
+
+
+if __name__ == "__main__":
+    commands = {"run": run, "guard": guard, "healthcheck": healthcheck}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    commands[sys.argv[1]]()
