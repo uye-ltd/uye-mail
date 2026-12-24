@@ -42,7 +42,7 @@ services:
 - **Changes** of the password or the aliases apply after a restart of the container.
 - **Volumes:** `/var/mail` holds the messages, `/var/mail-state` the queue, the statistics of Rspamd and the certificate of port 25, which is made at the first start.
 - **Health check:** in the image. SMTP, IMAP and Rspamd answer. It does not need the relay or the internet.
-- **Root filesystem** is writable: docker-mailserver writes its configuration to `/etc` at the first start. The capabilities are tested one by one: without `CHOWN`, `DAC_OVERRIDE`, `SETGID` or `SETUID` nothing starts, without `FOWNER` the setup leaves wrong file modes, without `KILL` Rspamd and Postfix cannot stop their own workers.
+- **Root filesystem** is writable: docker-mailserver writes its configuration to `/etc` at the first start. Capabilities were tried one by one, except `SETGID`: without `CHOWN`, `DAC_OVERRIDE` or `SETUID` nothing starts, without `FOWNER` the setup leaves wrong file modes, without `KILL` Rspamd and Postfix cannot stop their own workers.
 - A stop takes about 20 seconds.
 
 Make the hash. The password goes through standard input, never into arguments:
@@ -99,7 +99,7 @@ Moving a message to Junk teaches Rspamd that it is spam, moving it out teaches t
 
 **Our own domain as sender.** Mail from Keycloak also comes in from outside: relay, Brevo, MX, this server. Its envelope belongs to Brevo, but its DKIM signature is ours, so it passes DMARC and is delivered. A message that shows or uses `uye.rocks` or a subdomain without passing DMARC goes to Junk, whatever its score. It is not refused, because the DMARC policy of the domain is `p=none`, and a DNS failure or a forwarder that breaks the signature would then lose genuine mail.
 
-Off: ClamAV, fail2ban, POP3, ManageSieve, SpamAssassin, Amavis, OpenDKIM, OpenDMARC, update checks and reports by mail. The web interface of Rspamd listens on loopback inside the container. Outgoing mail is not signed here; Brevo signs it.
+Off: ClamAV, fail2ban, POP3, ManageSieve, SpamAssassin, Amavis, OpenDKIM, OpenDMARC, update checks and reports by mail. The web interface of Rspamd listens on loopback inside the container. Rspamd asks DNS blocklists about the sending server and the links in a message, but sends no hashes of messages to rspamd.com. Outgoing mail is not signed here; Brevo signs it.
 
 ## Metrics
 

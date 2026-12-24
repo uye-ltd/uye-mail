@@ -176,6 +176,8 @@ done
 ok 'our own mail that comes back through Brevo is accepted; SPF, DKIM and DMARC were checked'
 
 step 'spam and forgeries'
+fuzzy="$(server rspamadm configdump fuzzy_check 2>/dev/null)"
+grep -q 'enabled = false' <<< "$fuzzy" || fail 'Rspamd sends hashes of messages to rspamd.com'
 gtube='XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X'
 refused 554 GTUBE --subject gtube --body "$gtube" privacy@uye.rocks
 accepted --subject forged-header --from b@bounces.example.net --header 'From: UYE <no-reply@uye.rocks>' privacy@uye.rocks
