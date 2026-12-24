@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The watched tags must not move until the candidate has a valid signature.
+# The watched tags must not move until both candidates have valid signatures.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +21,7 @@ name="${name%%[:@]*}"
 [ ! -e "$STATE/fail_$name" ] || exit 1
 case "$name" in
   uye-mail-relay) char=a ;;
+  uye-mail-server) char=b ;;
   *) exit 1 ;;
 esac
 if [[ "$ref" == *@* && -e "$STATE/fail_digest_$name" ]]; then exit 1; fi
@@ -53,25 +54,20 @@ count() { grep -c "^$1 " "$CALLS" || true; }
 
 reset
 run
-[ "$(count cosign)" -eq 2 ] && [ "$(count docker)" -eq 1 ]
-[ "$(head -n 2 "$CALLS" | grep -c '^cosign ')" -eq 2 ]
+[ "$(count cosign)" -eq 4 ] && [ "$(count docker)" -eq 2 ]
+[ "$(head -n 4 "$CALLS" | grep -c '^cosign ')" -eq 4 ]
 grep -q -- '--certificate-identity https://github.com/uye-ltd/uye-mail/.github/workflows/ci.yml@refs/heads/main' "$CALLS"
 grep -q -- '--prefer-index=false' "$CALLS"
 
-reset
-touch "$STATE/fail_uye-mail-relay"
-if run; then echo 'signature failure did not stop promotion' >&2; exit 1; fi
-[ "$(count docker)" -eq 0 ]
-
-reset
-touch "$STATE/invalid_uye-mail-relay"
-if run; then echo 'malformed digest did not stop promotion' >&2; exit 1; fi
-[ "$(count docker)" -eq 0 ]
-
-reset
-touch "$STATE/fail_digest_uye-mail-relay"
-if run; then echo 'digest signature failure did not stop promotion' >&2; exit 1; fi
-[ "$(count docker)" -eq 0 ]
+# Neither tag may move when either image is bad.
+for name in uye-mail-relay uye-mail-server; do
+  for fault in fail invalid fail_digest; do
+    reset
+    touch "$STATE/${fault}_$name"
+    if run; then echo "$fault of $name did not stop promotion" >&2; exit 1; fi
+    [ "$(count docker)" -eq 0 ]
+  done
+done
 
 reset
 touch "$STATE/mismatch"

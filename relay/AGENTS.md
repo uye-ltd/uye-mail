@@ -1,10 +1,10 @@
 # AGENTS.md: relay/
 
-Outbound mail relay for UYE. `README.md` holds the contract; change it together with the manifest `uye-mail.yml` in `infra-ansible`. The rest of this repository is a planned full mail server: do not mix the two.
+Outbound mail relay for UYE. `README.md` holds the contract; change it together with the manifest `uye-mail.yml` in `infra-ansible`. The inbound mail server is the separate image in `../server`; it is one of the relay's clients. Do not mix the two.
 
 ## Delivery
 
-CI signs and promotes only from protected `main`; a merge is a production release. The executor needs: workflow `ci.yml`, SHA tag equal to `latest`, a keyless cosign signature, the label `org.opencontainers.image.revision`, and a single manifest (`provenance: false`, `sbom: false`). The GHCR package must be public. CI never connects to the server or to Brevo.
+A release covers this image and `uye-mail-server` together. CI signs and promotes only from protected `main`; a merge is a production release. The executor needs: workflow `ci.yml`, SHA tag equal to `latest`, a keyless cosign signature, the label `org.opencontainers.image.revision`, and a single manifest (`provenance: false`, `sbom: false`). The GHCR package must be public. CI never connects to the server or to Brevo.
 
 ## Rules
 

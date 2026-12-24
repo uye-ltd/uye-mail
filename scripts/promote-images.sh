@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Move :latest only after the candidate has a valid signature from this workflow.
+# Move both :latest tags, only after both candidates have a valid signature from this workflow.
 set -euo pipefail
 
 : "${GITHUB_REPOSITORY:?}"
 : "${GITHUB_REPOSITORY_OWNER:?}"
 : "${GITHUB_SHA:?}"
 identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main"
-names=(uye-mail-relay)
+names=(uye-mail-relay uye-mail-server)
 images=() digests=()
 for name in "${names[@]}"; do
   image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$name"

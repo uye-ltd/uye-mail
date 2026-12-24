@@ -1,6 +1,6 @@
 # uye-mail relay
 
-Outbound mail only: UYE services on `mail-net` hand messages to `uye-mail:25`, and this Postfix sends them through Brevo. It receives nothing from the internet. The full mail server planned in the rest of this repository is separate; nothing here uses it.
+Outbound mail only: UYE services on `mail-net` hand messages to `uye-mail:25`, and this Postfix sends them through Brevo. It receives nothing from the internet; that is the job of the mail server in `../server`, which sends its outbound mail through this relay too.
 
 Image: `ghcr.io/uye-ltd/uye-mail-relay`. The manifest, networks, credentials and playbook live in `infra-ansible`.
 
@@ -76,10 +76,10 @@ Rotate the key: create a new one in Brevo, update the Keychain item, run `playbo
 ## Development
 
 ```bash
-make lint   # shell, Dockerfile, workflow, unit tests, promotion rules; needs Docker
+make lint   # the whole repository: shell, Dockerfiles, workflow, unit tests, promotion rules; needs Docker
 make test   # the same, then the relay against a fake Brevo; about 1 minute
 ```
 
 The test stack has no route to the internet. The fake upstream answers to Brevo's name with a certificate from a test CA, so the image has no test settings.
 
-A merge to `main` is a production release: CI builds, signs and promotes the image, and `uye-deploy` installs it.
+A merge to `main` is a production release: CI builds, signs and promotes both images of this repository, and `uye-deploy` installs it.

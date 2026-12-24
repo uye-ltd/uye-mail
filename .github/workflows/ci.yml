@@ -22,10 +22,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
-      - name: Check shell, Dockerfile, workflow and the guard
-        run: relay/tests/lint.sh
-      - name: Check signed image promotion rules
-        run: relay/tests/promote-images.sh
+      - name: Check shell, Dockerfiles, workflow, unit tests and promotion rules
+        run: tests/lint.sh
 
   stack:
     runs-on: ubuntu-latest
@@ -39,11 +37,26 @@ jobs:
       - name: Relay mail to a fake upstream
         run: relay/tests/stack.sh
 
+  server-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Receive, read, send and restore mail without the internet
+        run: server/tests/stack.sh
+
   build:
-    name: Build, push, and sign
-    needs: [lint, stack]
+    name: Build, push, and sign ${{ matrix.part }}
+    needs: [lint, stack, server-stack]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        part: [relay, server]
     permissions:
       contents: read
       packages: write
@@ -71,8 +84,8 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
-          context: relay
-          tags: ghcr.io/uye-ltd/uye-mail-relay:${{ github.sha }}
+          context: ${{ matrix.part }}
+          tags: ghcr.io/uye-ltd/uye-mail-${{ matrix.part }}:${{ github.sha }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
           push: true
           # A single image manifest, not an index: promote-images.sh compares digests.
@@ -84,12 +97,13 @@ jobs:
         # against this workflow's OIDC identity.
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ghcr.io/uye-ltd/uye-mail-${{ matrix.part }}
         run: |
           cosign sign --yes --new-bundle-format=false --use-signing-config=false \
-            "ghcr.io/uye-ltd/uye-mail-relay@$DIGEST"
+            "$IMAGE@$DIGEST"
 
   promote:
-    name: Promote signed digest
+    name: Promote both signed digests
     needs: build
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -108,4 +122,4 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - run: relay/scripts/promote-images.sh
+      - run: scripts/promote-images.sh

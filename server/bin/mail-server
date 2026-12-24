@@ -1,0 +1,274 @@
+#!/usr/bin/python3 -I
+"""Entry point of the inbound mail server.
+
+  mail-server run           PID 1: check the input, write the runtime config, start docker-mailserver
+  mail-server guard         unprivileged: redact the log, serve metrics
+  mail-server healthcheck   SMTP on 25, IMAP and Rspamd answer
+  mail-server backup        write all state to stdout as a tar archive; works while the server runs
+  mail-server restore       read that archive from stdin into empty volumes
+"""
+import grp
+import http.server
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+DOMAIN = "uye.rocks"
+MAILBOX = f"admin@{DOMAIN}"
+ALIASES = ("privacy", "postmaster", "abuse")
+INPUT = Path("/run/uye-mail")  # mounted: password, and optionally aliases
+CONFIG = Path("/etc/uye-mail")
+MASTER = Path("/usr/share/uye-mail/master.cf")
+VOLUMES = ("mail", "mail-state")  # under /var
+CERTIFICATE = Path("/var/mail-state/tls")
+GUARD_UID = GUARD_GID = 6000
+METRICS_PORT, IMAP_PORT, RSPAMD_PORT = 9154, 10993, 11332
+
+# --- run -------------------------------------------------------------------------------------
+
+HASH = re.compile(r"(?:\{SHA512-CRYPT\})?(\$6\$(?:rounds=\d+\$)?[./0-9A-Za-z]{8,16}\$[./0-9A-Za-z]{86})")
+
+
+def password_hash():
+    path = INPUT / "password"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        sys.exit(f"mail-server: {path} is missing or not readable")
+    match = HASH.fullmatch(lines[0].strip()) if len(lines) == 1 else None
+    if not match:  # the content may be a plain password, so it is not shown
+        sys.exit(f"mail-server: {path} must be one line with a SHA512-CRYPT hash ($6$...)")
+    return "{SHA512-CRYPT}" + match[1]
+
+
+def aliases():
+    path, names = INPUT / "aliases", list(ALIASES)
+    if path.exists():
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            name = line.partition("#")[0].strip().lower()
+            if name and not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name):
+                sys.exit(f"mail-server: {path}, line {number}: expected the part of an address before the @")
+            names += [name] if name else []
+    return sorted(set(names) - {"admin"})
+
+
+def inbound():
+    """The network infra-edge connects through, and the container's address on it."""
+    try:
+        network = ipaddress.ip_network(os.environ.get("INBOUND_SUBNET", ""))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((str(network.network_address + 1), 9))  # picks a route, sends nothing
+            address = probe.getsockname()[0]
+        if ipaddress.ip_address(address) not in network:
+            raise ValueError("no address in it")
+    except (ValueError, OSError) as error:
+        sys.exit(f"mail-server: INBOUND_SUBNET must be the subnet of the inbound network: {error}")
+    return network, address
+
+
+def catch_all():
+    value = os.environ.get("CATCH_ALL", "off")
+    if value not in ("on", "off"):
+        sys.exit("mail-server: CATCH_ALL must be on or off")
+    return value == "on"
+
+
+def write(name, lines, group="root", mode=0o644):
+    path = CONFIG / name
+    path.unlink(missing_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+        stream.writelines(line + "\n" for line in lines)
+    os.chown(path, 0, grp.getgrnam(group).gr_gid)
+    path.chmod(mode)
+
+
+def configure():
+    secret, names, (network, address), everything = password_hash(), aliases(), inbound(), catch_all()
+    CONFIG.mkdir(exist_ok=True)
+    write("passwd", [f"{MAILBOX}:{secret}"], group="dovecot", mode=0o640)
+    write("dovecot.conf", [f"haproxy_trusted_networks = {network} 127.0.0.0/8"])
+    write("virtual", [f"{name}@{DOMAIN} {MAILBOX}" for name in names]
+          + ([f"@{DOMAIN} {MAILBOX}"] if everything else []))
+    # Who may send as which address. The catch-all is not in it.
+    own = [MAILBOX.partition("@")[0], *names]
+    write("senders", [f"{name}@{DOMAIN} {MAILBOX}" for name in own])
+    # The display name may not contain "@", "<" or ",", so it cannot show another address. The relay
+    # has the same rule.
+    header, one = r"^(Resent-)?(From|Sender)\s*:", "|".join(map(re.escape, own))
+    write("sender_headers", [
+        rf'/{header}\s*("?[^@<>,"]*"?\s*<)?({one})@{re.escape(DOMAIN)}>?\s*$/ DUNNO',
+        rf"/{header}/ REJECT 5.7.1 sender header must be one of your own addresses"])
+    master = MASTER.read_text(encoding="utf-8").replace("@LISTEN@", address)
+    Path("/etc/postfix/master.cf").write_text(master, encoding="utf-8")
+
+
+def certificate():
+    """Self-signed, for STARTTLS on port 25: sending servers do not verify it."""
+    if (CERTIFICATE / "cert.pem").exists():
+        return
+    CERTIFICATE.mkdir(mode=0o700, exist_ok=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-days", "3650", "-subj", f"/CN=mail.{DOMAIN}", "-addext",
+                    f"subjectAltName=DNS:mail.{DOMAIN}", "-keyout", CERTIFICATE / "key.pem",
+                    "-out", CERTIFICATE / "cert.new"], check=True, stderr=subprocess.DEVNULL)
+    (CERTIFICATE / "cert.new").rename(CERTIFICATE / "cert.pem")
+
+
+def run():
+    configure()
+    for name in VOLUMES:
+        if not os.path.ismount(f"/var/{name}"):
+            sys.exit(f"mail-server: /var/{name} must be a volume, or mail is lost with the container")
+    certificate()
+    guard_process = subprocess.Popen(
+        [sys.executable, "-I", __file__, "guard"], stdin=subprocess.PIPE, user=GUARD_UID, group=GUARD_GID,
+        extra_groups=[grp.getgrnam("postdrop").gr_gid])  # postdrop: reads the queue listing
+    server = subprocess.Popen(["supervisord", "-c", "/etc/supervisor/supervisord.conf"],
+                              stdin=subprocess.DEVNULL, stdout=guard_process.stdin, stderr=guard_process.stdin)
+    guard_process.stdin.close()
+    # docker-mailserver also sends SIGTERM to PID 1 when its setup fails.
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: server.terminate())
+    # Neither works without the other; the restart policy starts both again.
+    while True:
+        pid, status = os.wait()
+        if pid == server.pid:
+            try:
+                guard_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.exit(os.waitstatus_to_exitcode(status) & 0xFF)
+        if pid == guard_process.pid:
+            server.terminate()
+            server.wait()
+            sys.exit(1)
+
+
+# --- guard: log ------------------------------------------------------------------------------
+
+# Container logs go to Loki, where every Grafana viewer can read them. No address is shown, not even
+# our own: the list of aliases is private. Kept: queue IDs, our own message IDs, host names, results.
+REDACT = re.compile(
+    rf"(?P<keep>\b(?:message-id|msgid)=<[^<>@\s]*@{re.escape(DOMAIN)}>)"
+    r"|(?P<field>\b(?:orig_to|to|from|user|message-id|msgid|sasl_username)=|\bqueued as )(?:<[^>]*>|[^\s,<]+)"
+    r"|(?:\"[^\"]*\"|[^\s<>,;:=\"'()\[\]]+)@[^\s<>,;:=\"'()\[\]]+")
+HEADER = re.compile(r"(: (?:reject|warning): header [\w-]+:).*( from \S+\[[\d.]+\]; from=<)")
+LOCAL = re.compile(r"\[127\.0\.0\.1\]|\brip=127\.0\.0\.1\b")  # the health check
+
+
+def redact(line):
+    line = HEADER.sub(r"\1 <hidden>\2", line)
+    return REDACT.sub(lambda m: m["keep"] or f"{m['field'] or ''}<hidden>", line)
+
+
+def follow_log(stream, out):
+    for raw in stream:
+        line = raw.decode("utf-8", "replace").rstrip("\n")
+        if not LOCAL.search(line):
+            out.write(redact(line) + "\n")
+            out.flush()
+
+
+# --- guard: metrics --------------------------------------------------------------------------
+
+def queue():
+    """Number of queued messages and the age of the oldest one."""
+    listing = subprocess.run(["postqueue", "-j"], capture_output=True, timeout=10, check=True).stdout
+    arrivals = [json.loads(line)["arrival_time"] for line in listing.splitlines() if line]
+    return len(arrivals), max(0, int(time.time()) - min(arrivals)) if arrivals else 0
+
+
+def metrics():
+    length, oldest = queue()
+    values = {"healthy": int(not failure()), "queue_messages": length, "queue_oldest_seconds": oldest}
+    return "".join(f"# TYPE uye_mail_server_{name} gauge\nuye_mail_server_{name} {value}\n"
+                   for name, value in values.items())
+
+
+class Metrics(http.server.BaseHTTPRequestHandler):
+    timeout = 10
+
+    def do_GET(self):
+        status, body = 404, "not found\n"
+        if self.path == "/metrics":
+            try:
+                status, body = 200, metrics()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                status, body = 500, "queue unavailable\n"  # the target shows as down
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *_):
+        pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = daemon_threads = True
+
+
+def guard():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    server = Server(("0.0.0.0", METRICS_PORT), Metrics)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    follow_log(sys.stdin.buffer, sys.stdout)
+
+
+# --- health ----------------------------------------------------------------------------------
+
+def failure():
+    """What does not answer. Neither the relay nor the internet is needed for incoming mail."""
+    proxy = f"PROXY TCP4 127.0.0.1 127.0.0.1 9 {IMAP_PORT}\r\n".encode()
+    for name, port, hello, goodbye, expected in (
+            ("SMTP", 25, b"", b"QUIT\r\n", b"220 "), ("IMAP", IMAP_PORT, proxy, b"0 LOGOUT\r\n", b"* OK"),
+            ("Rspamd", RSPAMD_PORT, b"", b"", b"")):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+                connection.sendall(hello)
+                if expected and not connection.recv(512).startswith(expected):
+                    return name
+                connection.sendall(goodbye)
+        except OSError:
+            return name
+    return None
+
+
+def healthcheck():
+    if name := failure():
+        sys.exit(f"{name} does not answer")
+
+
+# --- backup ----------------------------------------------------------------------------------
+
+def backup():
+    if sys.stdout.isatty():
+        sys.exit("mail-server: redirect the archive to a file")
+    # Sockets are recreated at start. 1: a file changed or vanished while it was read, which is normal
+    # here: messages are never modified, only added, renamed and removed.
+    status = subprocess.run(["tar", "-C", "/var", "--numeric-owner", "--warning=no-file-ignored",
+                             "-cf", "-", *VOLUMES]).returncode
+    sys.exit(0 if status == 1 else status)
+
+
+def restore():
+    for name in VOLUMES:
+        if not os.path.ismount(f"/var/{name}") or os.listdir(f"/var/{name}"):
+            sys.exit(f"mail-server: /var/{name} must be an empty volume")
+    sys.exit(subprocess.run(["tar", "-C", "/var", "--numeric-owner", "-xpf", "-", *VOLUMES]).returncode)
+
+
+if __name__ == "__main__":
+    commands = {"run": run, "guard": guard, "healthcheck": healthcheck, "backup": backup, "restore": restore}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    commands[sys.argv[1]]()
