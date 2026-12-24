@@ -1,0 +1,2 @@
+# The one mailbox. The password is not here: dovecot.cf reads the mounted hash.
+admin@uye.rocks|{CRYPT}!

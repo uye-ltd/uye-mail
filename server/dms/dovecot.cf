@@ -1,0 +1,23 @@
+# Read after the configuration of docker-mailserver.
+
+# One listener, for infra-edge, which has ended TLS on 993. The hop stays inside the host: loopback,
+# then the bridge of the inbound network. Dovecot drops connections from any other address
+# (haproxy_trusted_networks in the included file), so cleartext login is possible here only.
+service imap-login {
+  inet_listener imap {
+    port = 10993
+    haproxy = yes
+  }
+  inet_listener imaps {
+    port = 0
+  }
+}
+ssl = no
+auth_allow_cleartext = yes
+!include /etc/uye-mail/dovecot.conf
+
+passdb passdb-default {
+  passwd_file_path = /etc/uye-mail/passwd
+}
+# docker-mailserver logs a part of the SHA-1 of each wrong password.
+auth_verbose_passwords = no

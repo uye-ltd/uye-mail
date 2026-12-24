@@ -1,0 +1,45 @@
+# Appended to the main.cf of docker-mailserver; a later value wins. Services are in postfix/master.cf.
+# /etc/uye-mail is written by bin/mail-server at every start.
+
+# --- port 25: mail for uye.rocks and nothing else ------------------------------------------------
+mydomain = uye.rocks
+myorigin = uye.rocks
+virtual_mailbox_domains = uye.rocks
+virtual_alias_maps = texthash:/etc/uye-mail/virtual
+# No local(8) delivery and no trusted clients.
+mydestination =
+relay_domains =
+local_recipient_maps =
+local_transport = error:5.1.1 no local delivery
+alias_maps =
+alias_database =
+mynetworks =
+smtpd_client_restrictions =
+smtpd_helo_restrictions = reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname
+smtpd_sender_restrictions = reject_non_fqdn_sender, reject_unknown_sender_domain
+smtpd_relay_restrictions = reject_unauth_destination
+smtpd_recipient_restrictions = reject_unauth_destination
+smtpd_data_restrictions = reject_unauth_pipelining
+smtpd_client_connection_count_limit = 10
+# The health check skips the greeting delay.
+postscreen_access_list = cidr:{{127.0.0.0/8 permit}}
+# Without Rspamd nothing gets in unchecked; senders try again.
+milter_default_action = tempfail
+# docker-mailserver removes some headers of incoming mail; keep it as it was sent.
+header_checks =
+smtp_header_checks =
+
+# --- outbound: the relay or the queue ------------------------------------------------------------
+# With a relayhost Postfix never looks up an MX record. The relay has no TLS and no login.
+relayhost = [uye-mail]:25
+smtp_fallback_relay =
+smtp_host_lookup = native
+smtp_tls_security_level = none
+# The relay takes 10 recipients in a message; longer lists are split.
+smtp_destination_recipient_limit = 10
+# Bounces reach local mailboxes only. An empty sender never leaves; the relay would refuse it too.
+sender_dependent_default_transport_maps = inline:{ { <> = discard: } }
+notify_classes =
+
+# Queue file names that do not depend on the inode, so a restored queue is valid.
+enable_long_queue_ids = yes

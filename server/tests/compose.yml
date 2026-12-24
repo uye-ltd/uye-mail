@@ -1,0 +1,71 @@
+# Disposable test stack without any route to the internet. `server` has the same settings as the
+# runtime contract in README.md, apart from the name server and the published ports.
+services:
+  server:
+    image: uye-mail-server:test
+    pull_policy: never
+    build: ..
+    hostname: mail.uye.rocks
+    environment:
+      INBOUND_SUBNET: ${INBOUND_SUBNET:-172.31.251.0/28}
+      CATCH_ALL: ${CATCH_ALL:-on}
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 256
+    stop_grace_period: 60s
+    volumes:
+      - mail:/var/mail
+      - state:/var/mail-state
+      - ${TEST_DIR:-.}/input:/run/uye-mail:ro
+    dns: ["${OUTSIDE:-172.31.251.10}"]
+    networks: [inbound, mail, telemetry]
+
+  # The internet: name server, mail server of strangers, senders. It also plays infra-edge, which
+  # connects from the inbound network as well.
+  outside:
+    image: uye-mail-server:test
+    pull_policy: never
+    entrypoint: [python3, -u, /tests/outside.py]
+    environment:
+      OUTSIDE: ${OUTSIDE:-172.31.251.10}
+    init: true
+    healthcheck: {disable: true}
+    volumes:
+      - .:/tests:ro
+      - ${TEST_DIR:-.}/dns:/dns:ro
+      - ${TEST_DIR:-.}/secret:/secret:ro
+      - ${TEST_DIR:-.}/outside:/inbox
+    networks:
+      inbound:
+        ipv4_address: ${OUTSIDE:-172.31.251.10}
+
+  # The relay of ../../relay, as a server that only stores what it is given.
+  relay:
+    image: uye-mail-server:test
+    pull_policy: never
+    entrypoint: [python3, -u, /tests/sink.py]
+    init: true
+    healthcheck: {disable: true}
+    volumes:
+      - .:/tests:ro
+      - ${TEST_DIR:-.}/secret:/secret:ro
+      - ${TEST_DIR:-.}/relayed:/inbox
+    networks:
+      mail:
+        aliases: [uye-mail]
+
+networks:
+  inbound:
+    internal: true
+    ipam:
+      config: [{subnet: "${INBOUND_SUBNET:-172.31.251.0/28}"}]
+  mail:
+    internal: true
+  telemetry:
+    internal: true
+
+volumes:
+  mail:
+  state:
