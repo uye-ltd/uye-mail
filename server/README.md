@@ -147,6 +147,6 @@ make lint   # the whole repository; needs Docker
 make test   # the same, then the server with fake internet, relay and infra-edge; about 2 minutes
 ```
 
-The test stack has no route to the internet. `TEST_INBOUND_NET` changes its subnet if `172.31.251.0/28` is taken.
+The test stack has its own name server that knows only test names, so nothing reaches the internet. `TEST_INBOUND_NET` changes its subnet if `172.31.251.0/28` is taken.
 
 Updating docker-mailserver: read its changelog first. `dms/postfix-main.cf`, `dms/dovecot.cf` and `rspamd/` build on its files, and `postfix/master.cf` replaces one.

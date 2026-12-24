@@ -1,5 +1,6 @@
-# Disposable test stack without any route to the internet. `server` has the same settings as the
-# runtime contract in README.md, apart from the name server and the published ports.
+# Disposable test stack. `server` has the same settings as the runtime contract in README.md, apart
+# from the name server and the numbers of the published ports. Only `inbound` is not internal, as in
+# production; the name server knows no real name, so nothing can reach the internet.
 services:
   server:
     image: uye-mail-server:test
@@ -15,6 +16,7 @@ services:
     mem_limit: 1g
     pids_limit: 256
     stop_grace_period: 60s
+    ports: ["127.0.0.1::10465", "127.0.0.1::10993"]
     volumes:
       - mail:/var/mail
       - state:/var/mail-state
@@ -58,7 +60,6 @@ services:
 
 networks:
   inbound:
-    internal: true
     ipam:
       config: [{subnet: "${INBOUND_SUBNET:-172.31.251.0/28}"}]
   mail:

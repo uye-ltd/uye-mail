@@ -24,7 +24,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-SERVER, IMAP, SUBMISSION = os.environ.get("SERVER", "mail.uye.rocks"), 10993, 10465
+SERVER = os.environ.get("SERVER", "mail.uye.rocks")
+IMAP, SUBMISSION = int(os.environ.get("IMAP", 10993)), int(os.environ.get("SUBMISSION", 10465))
+SECRET = Path(os.environ.get("SECRET", "/secret"))
 LOGIN = "admin@uye.rocks"
 TLS = ssl._create_unverified_context()  # self-signed on purpose
 # The address infra-edge reports; it must be the one that is logged.
@@ -35,7 +37,7 @@ BODY = "Hello, the garden fence needs new paint before winter. Could we choose a
 
 
 def password():
-    return Path("/secret/password").read_text(encoding="utf-8").strip()
+    return (SECRET / "password").read_text(encoding="utf-8").strip()
 
 
 def through_edge(port, proxy=True):
@@ -77,7 +79,7 @@ def signed(headers, body, domain):
     sender = next(h for h in headers if h.startswith("From:"))
     digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
     field = f"DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d={domain}; s=test; h=From; bh={digest}; b="
-    signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "/secret/dkim.pem"], check=True,
+    signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", SECRET / "dkim.pem"], check=True,
                                input=f"{sender}\r\n{field}".encode(), capture_output=True).stdout
     return [field + base64.b64encode(signature).decode(), *headers]
 

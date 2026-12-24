@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The mail server on networks without a route to the internet. `outside` plays every stranger, the
-# name server and infra-edge; `relay` stores what is sent out.
+# The mail server with a fake internet. `outside` plays every stranger, the name server and
+# infra-edge; `relay` stores what is sent out.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -137,6 +137,15 @@ is 'IMAP login through infra-edge' ok "$(client login)"
 is 'IMAP without the PROXY header' closed "$(client bare 10993)"
 [[ "$(client bare 10465)" != 220* ]] || fail 'submission answers without the PROXY header'
 ok 'IMAP and submission only for infra-edge, with the PROXY header; Rspamd, POP3, ManageSieve closed'
+
+published() { docker port "$server" "$1" | cut -d: -f2; }
+from_host() {
+  SERVER=127.0.0.1 IMAP="$(published 10993)" SUBMISSION="$(published 10465)" SECRET="$tmp/secret" \
+    python3 "$root/tests/mail.py" "$@"
+}
+is 'IMAP login through the published port' ok "$(from_host login)"
+is 'submission through the published port' accepted "$(from_host send --submission --from admin@uye.rocks abuse@uye.rocks)"
+ok 'both work through the ports published on loopback, as infra-edge uses them'
 
 step 'port 25 for strangers'
 client ehlo > "$tmp/ehlo"
