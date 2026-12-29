@@ -1,4 +1,4 @@
-FROM ghcr.io/docker-mailserver/docker-mailserver:17.0.0@sha256:38b84af8852c578a9a1cc8a5fbd5f2c9b6caddfac7048d0c2b46b4d2f5b122b7
+FROM ghcr.io/docker-mailserver/docker-mailserver:18.1.2@sha256:97ee2cc59166fed5b1679087148e31b7f99d187aec6bbb3638cd924d0d49eecd
 
 # Cron sends no reports by mail. The configuration does not change at runtime, so nothing watches it.
 # Stopping: the log and Valkey go last, their clients wait for them. Rspamd does not stop while it
